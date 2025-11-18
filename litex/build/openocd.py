@@ -118,6 +118,7 @@ proc jtagstream_poll {tap tx n} {
         incr i
         #echo tx[scan $txj %c]
     }
+    set txi [linsert $txi 0 {4 0x0}]
     set txi [concat {*}$txi]
 """
         cfg += f"""
@@ -127,7 +128,16 @@ proc jtagstream_poll {tap tx n} {
     #echo $txi:$rxi
     set rx ""
     set writable 1
+    set old_rxj 0x0000
+    set new_rxi {}
     foreach {rxj} $rxi {
+        set higher [expr {(("0x${rxj}" & 0x003f)<<4)}]
+        set lower [expr {("0x${old_rxj}" & 0xffc0)>>6}]
+        set new [expr {$higher + $lower}]
+        lappend new_rxi [format %X $new]
+        set old_rxj $rxj
+    }
+    foreach {rxj} $new_rxi {
         set readable [expr { "0x${rxj}" & 0x200 }]
         set writable [expr { "0x${rxj}" & $writable }]
         if {$readable} {
@@ -192,6 +202,7 @@ proc jtagstream_serve {tap port} {
         write_to_file("stream.cfg", cfg)
         script = "; ".join([
             "init",
+            "echo {}".format(tap_name),
             #"poll off", # FIXME: not supported for ECP5
             "irscan {} {:d}".format(tap_name, ir),
             "jtagstream_serve {} {:d}".format(tap_name, port),

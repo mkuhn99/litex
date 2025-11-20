@@ -1680,7 +1680,8 @@ class LiteXSoC(SoC):
         jtagbone = uart.UARTBone(
             phy           = jtagbone_phy,
             clk_freq      = self.sys_clk_freq,
-            address_width = self.bus.address_width
+            address_width = self.bus.address_width,
+            data_width    = self.bus.data_width
         )
         self.add_module(name=f"{name}_phy", module=jtagbone_phy)
         self.add_module(name=name,          module=jtagbone)
@@ -1758,8 +1759,9 @@ class LiteXSoC(SoC):
 
         # Add CPU's direct memory buses (if not already declared) ----------------------------------
         if hasattr(self.cpu, "add_memory_buses"):
+            print("§&$$&"*1000)
             self.cpu.add_memory_buses(
-                address_width = 32,
+                address_width = self.bus.address_width,
                 data_width    = sdram.crossbar.controller.data_width
             )
 
@@ -1788,6 +1790,7 @@ class LiteXSoC(SoC):
                     # UpConvert.
                     elif data_width_ratio > 1:
                         axi_port = axi.AXIInterface(
+                            address_width = self.bus.address_width,
                             data_width = port.data_width,
                             id_width   = len(mem_bus.aw.id),
                         )

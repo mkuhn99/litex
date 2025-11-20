@@ -58,6 +58,8 @@ class VexiiRiscv(CPU):
     with_rva         = False
     with_rvcbom      = False
     with_dma         = False
+    with_axilite_xlen = False
+    physical_width   = 32
     with_axi3        = False
     with_opensbi     = False
     jtag_tap         = False
@@ -107,7 +109,7 @@ class VexiiRiscv(CPU):
         return {
             "rom":      0x0000_0000,
             "sram":     0x1000_0000,
-            "main_ram": 0x4000_0000,
+            "main_ram": 0x10000_0000,
             "csr":      0xf000_0000,
             "clint":    0xf001_0000,
             "plic":     0xf0c0_0000,
@@ -134,7 +136,8 @@ class VexiiRiscv(CPU):
         cpu_group = parser.add_argument_group(title="CPU options")
 
         cpu_group.add_argument("--vexii-args",            default="",            help="Specify the CPU configuration")
-        # cpu_group.add_argument("--xlen",                  default=32,            help="Specify the RISC-V data width.")
+        cpu_group.add_argument("--xlen",                  default=32,            help="Specify the RISC-V data width.")
+        cpu_group.add_argument("--physical-width",                  default=32,            help="Specify the RISC-V address width.")
         cpu_group.add_argument("--cpu-count",             default=1,             help="How many VexiiRiscv CPU.")
         cpu_group.add_argument("--with-coherent-dma",     action="store_true",   help="Enable coherent DMA accesses.")
         cpu_group.add_argument("--with-jtag-tap",         action="store_true",   help="Add a embedded JTAG tap for debugging.")
@@ -160,8 +163,8 @@ class VexiiRiscv(CPU):
 
         vdir = get_data_mod("cpu", "vexiiriscv").data_location
         ndir = os.path.join(vdir, "ext", "VexiiRiscv")
-
-        NaxRiscv.git_setup("VexiiRiscv", ndir, "https://github.com/SpinalHDL/VexiiRiscv.git", "dev", "f71ef3bd", args.update_repo)
+        ndir = "/homes/mkuhn/litex_env/VexiiRiscv"
+        # NaxRiscv.git_setup("VexiiRiscv", ndir, "https://github.com/SpinalHDL/VexiiRiscv.git", "dev", "f71ef3bd", args.update_repo)
 
         if not args.cpu_variant:
             args.cpu_variant = "standard"
@@ -169,14 +172,15 @@ class VexiiRiscv(CPU):
         VexiiRiscv.vexii_args += " --with-mul --with-div --allow-bypass-from=0 --performance-counters=0"
         VexiiRiscv.vexii_args += " --fetch-l1 --fetch-l1-ways=2"
         VexiiRiscv.vexii_args += " --lsu-l1 --lsu-l1-ways=2  --with-lsu-bypass"
-        VexiiRiscv.vexii_args += " --relaxed-branch"
+        VexiiRiscv.vexii_args += f" --relaxed-branch --max-ipc --physical-width={args.physical_width} "
 
         if args.cpu_variant in ["linux", "debian"]:
             VexiiRiscv.with_opensbi = True
             VexiiRiscv.vexii_args += " --with-rva --with-supervisor"
             VexiiRiscv.vexii_args += " --fetch-l1-ways=4 --fetch-l1-mem-data-width-min=64"
             VexiiRiscv.vexii_args += " --lsu-l1-ways=4 --lsu-l1-mem-data-width-min=64"
-
+        elif args.xlen == 64:
+            VexiiRiscv.vexii_args += "--xlen=64"
         if args.cpu_variant in ["debian"]:
             VexiiRiscv.vexii_args += " --xlen=64 --with-rvc --with-rvf --with-rvd --fma-reduced-accuracy --fpu-ignore-subnormal"
 
@@ -184,7 +188,7 @@ class VexiiRiscv(CPU):
             VexiiRiscv.vexii_args += " --with-btb --with-ras --with-gshare"
 
 
-
+        VexiiRiscv.physical_width   = args.physical_width
         VexiiRiscv.jtag_tap         = args.with_jtag_tap
         VexiiRiscv.jtag_instruction = args.with_jtag_instruction
         VexiiRiscv.with_dma         = args.with_coherent_dma
@@ -225,7 +229,9 @@ class VexiiRiscv(CPU):
         self.variant          = "standard"
         self.reset            = Signal()
         self.interrupt        = Signal(32)
-        self.pbus             = pbus = axi.AXILiteInterface(address_width=32, data_width=32)
+        address_width         = 32 if VexiiRiscv.physical_width == 32 else 64
+        print(address_width)
+        self.pbus             = pbus = axi.AXILiteInterface(address_width=address_width, data_width=32)
 
         self.periph_buses     = [pbus] # Peripheral buses (Connected to main SoC's bus).
         self.memory_buses     = []           # Memory buses (Connected directly to LiteDRAM).
@@ -439,6 +445,8 @@ class VexiiRiscv(CPU):
             gen_args.append(f"--with-jtag-instruction")
         if(VexiiRiscv.with_dma) :
             gen_args.append(f"--with-dma")
+        if(VexiiRiscv.with_axilite_xlen) :
+            gen_args.append(f" --with-axilite-xlen")
         if(VexiiRiscv.with_axi3) :
             gen_args.append(f"--with-axi3")
         for arg in VexiiRiscv.vexii_video:
@@ -569,7 +577,7 @@ class VexiiRiscv(CPU):
 
         mbus = axi.AXIInterface(
             data_width    = VexiiRiscv.litedram_width,
-            address_width = 32,
+            address_width = address_width,
             id_width      = 8,
             version       = "axi3" if VexiiRiscv.with_axi3 else "axi4"
         )
@@ -657,7 +665,7 @@ class VexiiRiscv(CPU):
         for name, region in self.soc_bus.regions.items():
             if region.linker: # Remove virtual regions.
                 continue
-            if len(self.memory_buses) and name == 'main_ram': # m bus
+            if len(self.memory_buses) and (name == 'main_ram' or name == 'app' or name == 'program'): # m bus
                 bus = "m"
             else:
                 bus = "p"

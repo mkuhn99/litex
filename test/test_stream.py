@@ -11,6 +11,14 @@ from migen import *
 
 from litex.soc.interconnect.stream import *
 
+class SM(LiteXModule):
+    def __init__(self, n=2, dw=80):
+        self.source = Endpoint([('data', dw)])
+        self.sink = Endpoint([('data', dw)])
+        self.splitter = StreamSplitter(self.sink, n)
+        self.merger = StreamMerger(self.source, n)
+        for i in range(n):
+            self.comb += [self.splitter.sources[i].connect(self.merger.sinks[i])]
 
 class TestStream(unittest.TestCase):
     def pipe_test(self, dut):
@@ -40,7 +48,7 @@ class TestStream(unittest.TestCase):
                 if ((yield dut.source.data) != data):
                     dut.errors += 1
             yield
-        run_simulation(dut, [generator(dut), checker(dut)])
+        run_simulation(dut, [generator(dut), checker(dut)], vcd_name='test_stream.vcd')
         self.assertEqual(dut.errors, 0)
 
     def test_pipe_valid(self):
@@ -61,4 +69,16 @@ class TestStream(unittest.TestCase):
 
     def test_buffer_valid_ready(self):
         dut = Buffer([("data", 8)], pipe_valid=True, pipe_ready=True)
+        self.pipe_test(dut)
+
+    def test_sm_1(self):
+        dut = SM(2, 80)
+        self.pipe_test(dut)
+
+    def test_sm_2(self):
+        dut = SM(3, 80)
+        self.pipe_test(dut)
+
+    def test_sm_3(self):
+        dut = SM(1, 80)
         self.pipe_test(dut)

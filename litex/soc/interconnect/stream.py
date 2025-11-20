@@ -1047,3 +1047,85 @@ class BufferizeEndpoints(ModuleTransformer):
                 setattr(submodule, name, buf.source)
             else:
                 raise ValueError
+
+# FullCast -----------------------------------------------------------------------------------------
+
+class FullCast(CombinatorialActor):
+    def __init__(self, layout_from, layout_to, reverse_from=False, reverse_to=False):
+        self.sink   = Endpoint(_rawbits_layout(layout_from))
+        self.source = Endpoint(_rawbits_layout(layout_to))
+        CombinatorialActor.__init__(self)
+
+        # # #
+
+        sigs_from = self.sink.payload.flatten() + self.sink.param.flatten()
+        if reverse_from:
+            sigs_from = list(reversed(sigs_from))
+        sigs_to = self.source.payload.flatten() + self.source.param.flatten()
+        if reverse_to:
+            sigs_to = list(reversed(sigs_to))
+        if sum(len(s) for s in sigs_from) != sum(len(s) for s in sigs_to):
+            raise TypeError
+        self.comb += Cat(*sigs_to).eq(Cat(*sigs_from))
+
+# StreamSplitter/StreamMerger ----------------------------------------------------------------------
+
+class StreamSplitter(LiteXModule):
+    def __init__(self, in_endpoint, n):
+        dw = sum([c[1] for c in in_endpoint.description.payload_layout + in_endpoint.description.param_layout ]) + 2
+        padded_dw = -(-dw//n)*n
+        pad_w = padded_dw - dw
+        if pad_w != 0:
+            self.padded_endpoint = padded_endpoint = Endpoint(EndpointDescription(in_endpoint.description.payload_layout + [('pad', pad_w), ('last_', 1), ('first_', 1)], in_endpoint.description.param_layout))
+        else:
+            self.padded_endpoint = padded_endpoint = Endpoint(EndpointDescription(in_endpoint.description.payload_layout + [('last_', 1), ('first_', 1)], in_endpoint.description.param_layout))
+        self.flattened   = flattened   = Endpoint([('data', padded_dw)])
+        self.cast = cast = FullCast(self.padded_endpoint.description, flattened.description)
+        sub_packet_dw = padded_dw//n
+        self.sources = [Endpoint([('data', sub_packet_dw)]) for _ in range(n)]
+        self.comb += [
+            in_endpoint.connect(padded_endpoint, omit={'pad', 'last_', 'first_'}),
+            padded_endpoint.last_.eq(in_endpoint.last),
+            padded_endpoint.first_.eq(in_endpoint.first),
+            padded_endpoint.connect(cast.sink),
+            cast.source.connect(flattened),
+        ]
+
+        split_data = (self.sources[i].payload.data.eq(flattened.payload.data[i*sub_packet_dw:(i+1)*sub_packet_dw]) for i in range(n))
+        split_valid = (self.sources[i].valid.eq(flattened.valid) for i in range(n))
+        ready = Cat(*(self.sources[i].ready for i in range(n)))
+        merge_ready = (self.flattened.ready.eq(ready==Cat(*(1 for _ in range(n)))))
+        self.comb += [split_data, split_valid, merge_ready]
+
+
+class StreamMerger(LiteXModule):
+    def __init__(self, out_endpoint, n):
+        dw = sum([c[1] for c in out_endpoint.description.payload_layout + out_endpoint.description.param_layout ]) + 2
+        padded_dw = -(-dw//n)*n
+        pad_w = padded_dw - dw
+        sub_packet_dw = padded_dw//n
+        if pad_w != 0:
+            self.padded_endpoint = padded_endpoint = Endpoint(EndpointDescription(out_endpoint.description.payload_layout + [('pad', pad_w), ('last_', 1), ('first_', 1)], out_endpoint.description.param_layout))
+        else:
+            self.padded_endpoint = padded_endpoint = Endpoint(EndpointDescription(out_endpoint.description.payload_layout + [('last_', 1), ('first_', 1)], out_endpoint.description.param_layout))
+        self.flattened   = flattened   = Endpoint([('data', padded_dw)])
+        self.cast = cast = FullCast(flattened.description, self.padded_endpoint.description)
+        self.sinks = [Endpoint([('data', sub_packet_dw)]) for _ in range(n)]
+        self.comb += [
+            flattened.connect(self.cast.sink),
+            self.cast.source.connect(self.padded_endpoint),
+            self.padded_endpoint.connect(out_endpoint, omit={'pad', 'last_', 'first_'}),
+            out_endpoint.last.eq(self.padded_endpoint.last_),
+            out_endpoint.first.eq(self.padded_endpoint.first_),
+        ]
+
+        merge_data = (flattened.payload.data[i*sub_packet_dw:(i+1)*sub_packet_dw].eq(self.sinks[i].payload.data) for i in range(n))
+        self.valid = valid = Cat(*(self.sinks[i].valid for i in range(n)))
+        merge_valid = (flattened.valid.eq(self.valid==Cat(*(1 for _ in range(n)))))
+        split_ready = (self.sinks[i].ready.eq(flattened.ready) for i in range(n))
+        self.comb += [merge_data, merge_valid, split_ready]
+
+        self.error = Signal()
+        self.comb += [If(self.valid & (self.valid != Cat(*(1 for _ in range(n)))), self.error.eq(1)).Else(self.error.eq(0))]
+        self.error_count = CSRStorage(32)
+        self.sync += [If(self.error, self.error_count.storage.eq(self.error_count.storage + 1))]

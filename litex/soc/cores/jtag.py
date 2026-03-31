@@ -477,42 +477,73 @@ class JTAGPHY(LiteXModule):
             jtag_tdi = jtag_tdi_sr[-1]
 
         # JTAG Xfer FSM ----------------------------------------------------------------------------
-        valid = Signal()
-        ready = Signal()
-        data  = Signal(data_width)
-        count = Signal(max=data_width)
+        # Note:
+        # - Shift==1 -> cycles: pre_bits (#devices_in_front_of_our_device)+ payload_bits (10) + post_bits (#devices_behind_our_device)
+        # - pre_bits, post_bits are unknown
+        # - payload_bits will start with a '1' -> that allows us to ignore pre_bits
+        # - this implementation only allows post_bits < 9 -> if post_bits > payload_bits this implementation will advance the sink stream but the host will not recceive the data because it will be lost in the bypasses behind us
+        # - for post_bits > 0 this implementation will fill all bypass registers behind us with garbage, which is fine because the capture state will clear them anyway
+        # - Two fsm: fsm_tdo manages sink+tdo ; fsm_tdi manages source+tdi
+        # - the delay between tdi and tdo transaction depends on pre_bits, post_bits
 
-        fsm = FSM(reset_state="XFER-READY")
-        fsm = ClockDomainsRenamer("jtag")(fsm)
-        fsm = ResetInserter()(fsm)
-        self.submodules += fsm
-        self.comb += fsm.reset.eq(jtag.reset | jtag.capture)
-        fsm.act("XFER-READY",
-            jtag_tdo.eq(ready),
+        # JTAX TDO FSM:
+        self.source_ready = source_ready = Signal()
+        self.sink_valid = sink_valid = Signal()
+        self.sink_data = sink_data  = Signal(data_width)
+        self.count_tdo = count_tdo = Signal(max=data_width)
+        self.fsm_tdo = fsm_tdo = FSM(reset_state="XFER-READY")
+        fsm_tdo = ClockDomainsRenamer("jtag")(fsm_tdo)
+        fsm_tdo = ResetInserter()(fsm_tdo)
+        self.submodules += fsm_tdo
+        self.comb += fsm_tdo.reset.eq(jtag.reset | jtag.capture)
+        fsm_tdo.act("XFER-READY", 
+            jtag_tdo.eq(source_ready),
             If(jtag.shift,
-                sink.ready.eq(jtag_tdi),
-                NextValue(valid, sink.valid),
-                NextValue(data,  sink.data),
-                NextValue(count, 0),
+                NextValue(sink_valid, sink.valid),
+                NextValue(sink_data,  sink.data),
+                NextValue(count_tdo, 0),
                 NextState("XFER-DATA")
             )
         )
-        fsm.act("XFER-DATA",
-            jtag_tdo.eq(data),
-            If(jtag.shift,
-                NextValue(count, count + 1),
-                NextValue(data, Cat(data[1:], jtag_tdi)),
-                If(count == (data_width - 1),
-                    NextState("XFER-VALID")
-                )
+        fsm_tdo.act("XFER-DATA",
+            jtag_tdo.eq(sink_data[0]),
+            NextValue(count_tdo, count_tdo + 1),
+            NextValue(sink_data, sink_data[1:]),
+            If(count_tdo == (data_width - 1),
+                NextState("XFER-VALID")
             )
         )
-        fsm.act("XFER-VALID",
-            jtag_tdo.eq(valid),
+        fsm_tdo.act("XFER-VALID",
+            jtag_tdo.eq(sink_valid),
+            If(jtag.shift, sink.ready.eq(sink_valid)), # shift==0 -> this clock cycle is needed to bypass the devices behind us, do not advance the stream + only advance if data was already there at xfer-ready
+            NextState("XFER-READY")
+        )
+
+        self.source_data = source_data  = Signal(data_width)
+        self.count_tdi = count_tdi = Signal(max=data_width)
+        self.fsm_tdi = fsm_tdi = FSM(reset_state="XFER-READY")
+        fsm_tdi = ClockDomainsRenamer("jtag")(fsm_tdi)
+        fsm_tdi = ResetInserter()(fsm_tdi)
+        self.submodules += fsm_tdi
+        self.comb += fsm_tdi.reset.eq(jtag.reset | jtag.capture)
+        fsm_tdi.act("XFER-READY",
+            If(jtag.shift & jtag_tdi, # detect '1' (ready) of host to find the start of the stream
+                NextValue(count_tdi, 0),
+                NextState("XFER-DATA")
+            )
+        )
+        fsm_tdi.act("XFER-DATA",
+            NextValue(count_tdi, count_tdi + 1),
+            NextValue(source_data, Cat(source_data[1:], jtag_tdi)),
+            If(count_tdi == (data_width - 1),
+                NextState("XFER-VALID")
+            )
+        )
+        fsm_tdi.act("XFER-VALID",
             If(jtag.shift,
                 source.valid.eq(jtag_tdi),
-                source.data.eq(data),
-                NextValue(ready, source.ready),
+                source.data.eq(source_data),
+                NextValue(source_ready, source.ready),
                 NextState("XFER-READY")
             )
         )

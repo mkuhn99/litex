@@ -379,7 +379,7 @@ class StreamDecoder(stream.PipelinedActor):
         # # #
 
         # Decoders
-        decoders = [Decoder(True) for _ in range(nwords)]
+        self.decoders = decoders = [Decoder(True) for _ in range(nwords)]
         self.submodules += decoders
 
         # Control
